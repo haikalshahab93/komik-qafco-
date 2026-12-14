@@ -1,0 +1,109 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    /* ------------------------------ helpers ------------------------------ */
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function userPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function userData() {
+      return get(userPath()).data;
+    }
+
+    function hasProfile() {
+      return signedIn() && exists(userPath());
+    }
+
+    function isActive() {
+      return hasProfile() && userData().status == 'active';
+    }
+
+    function isAdmin() {
+      return isActive() && userData().role == 'admin';
+    }
+
+    function isStaff() {
+      return isActive() && userData().role in ['admin', 'leader'];
+    }
+
+    function sameDepartment(departmentId) {
+      return isActive() && userData().departmentId == departmentId;
+    }
+
+    function canReadAudience(audience, departmentId) {
+      return audience == 'public'
+        || isAdmin()
+        || (isActive() && audience == 'members')
+        || (isActive() && audience == 'department' && userData().departmentId == departmentId);
+    }
+
+    /* ------------------------------- users ------------------------------- */
+
+    match /users/{uid} {
+      // An administrator can read every profile; a member can read their own.
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+
+      // Self registration: always a pending member, never an admin.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role == 'member'
+        && request.resource.data.status == 'pending';
+
+      // Members may edit their own profile fields only.
+      allow update: if isAdmin()
+        || (signedIn()
+          && request.auth.uid == uid
+          && request.resource.data.role == resource.data.role
+          && request.resource.data.status == resource.data.status
+          && request.resource.data.departmentId == resource.data.departmentId);
+
+      allow delete: if isAdmin();
+    }
+
+    /* ---------------------------- departments ---------------------------- */
+
+    match /departments/{departmentId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    /* ------------------------------- posts ------------------------------- */
+
+    match /posts/{postId} {
+      allow read: if canReadAudience(resource.data.audience, resource.data.departmentId);
+
+      allow create: if isStaff()
+        && request.resource.data.authorId == request.auth.uid
+        && (isAdmin()
+          || (userData().role == 'leader'
+            && request.resource.data.departmentId == userData().departmentId));
+
+      // Authors keep control of their posts; admins of everything.
+      allow update, delete: if isAdmin()
+        || (isActive() && resource.data.authorId == request.auth.uid);
+    }
+
+    /* ------------------------------- events ------------------------------ */
+
+    match /events/{eventId} {
+      allow read: if canReadAudience(resource.data.audience, resource.data.departmentId);
+
+      allow create: if isStaff()
+        && (isAdmin()
+          || (userData().role == 'leader'
+            && request.resource.data.departmentId == userData().departmentId));
+
+      allow update, delete: if isAdmin()
+        || (isActive()
+          && userData().role == 'leader'
+          && resource.data.departmentId == userData().departmentId);
+    }
+  }
+}
